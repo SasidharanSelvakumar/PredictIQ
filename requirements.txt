@@ -1,0 +1,16 @@
+scikit-learn
+xgboost
+mlflow
+imbalanced-learn
+pandas
+numpy
+matplotlib
+seaborn
+fastapi
+uvicorn
+sqlalchemy
+psycopg2-binary
+python-dotenv
+joblib
+boto3
+scipy

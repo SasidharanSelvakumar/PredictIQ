@@ -1,0 +1,12 @@
+venv/
+.env
+ml/data/
+ml/models/
+__pycache__/
+*.pyc
+mlruns/
+.ipynb_checkpoints/
+dist/
+build/
+*.db
+predictiq_dev.db

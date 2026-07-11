@@ -1,0 +1,136 @@
+# =============================================================================
+# deploy.yml — GitHub Actions CI/CD Pipeline for PredictIQ
+# =============================================================================
+#
+# WHAT IS GITHUB ACTIONS?
+#   GitHub Actions is a built-in CI/CD (Continuous Integration / Continuous
+#   Deployment) system. Every time you push code to GitHub, it automatically
+#   spins up a fresh Linux machine, runs your defined steps, and reports
+#   success or failure in the "Actions" tab of your repo.
+#
+# WHAT ARE GITHUB SECRETS?
+#   Secrets are encrypted environment variables stored securely in your GitHub
+#   repo. They let you reference sensitive values (SSH keys, passwords, IPs)
+#   in your workflow file WITHOUT ever hardcoding them in plain text.
+#
+#   Why this matters:
+#   - Your workflow file is committed to a PUBLIC (or team-visible) repo.
+#     If you typed your EC2 IP or SSH key directly in this file, anyone
+#     could see it and compromise your server.
+#   - Secrets are encrypted at rest, masked in logs, and only exposed to
+#     workflow runs on your repo — never to forks or pull requests from
+#     outside contributors.
+#
+#   How to add them:
+#     GitHub repo → Settings → Secrets and variables → Actions → New repository secret
+#
+#   Required secrets for this pipeline:
+#     EC2_HOST    : Your EC2 instance's public IP address (e.g. 54.123.45.67)
+#     EC2_USER    : The SSH login user — always "ubuntu" for Ubuntu AMIs
+#     EC2_SSH_KEY : The full private key content from your .pem file (see below)
+#
+#   How to get EC2_SSH_KEY from your .pem file:
+#     On Mac/Linux: cat your-key.pem | pbcopy   (copies to clipboard)
+#     On Windows:   type your-key.pem            (copy the output)
+#     Paste the ENTIRE content including:
+#       -----BEGIN RSA PRIVATE KEY-----
+#       ...
+#       -----END RSA PRIVATE KEY-----
+#
+# WHAT IS appleboy/ssh-action?
+#   A popular, open-source GitHub Action that establishes an SSH connection
+#   to a remote server and runs shell commands on it — exactly like typing
+#   commands in your own terminal, but automated.
+#   GitHub: https://github.com/appleboy/ssh-action
+#
+# WHAT IS AN ELASTIC IP AND WHY DOES IT MATTER?
+#   By default, every time you STOP and START an EC2 instance, AWS assigns
+#   it a NEW public IP address. This would break your GitHub Secret
+#   (EC2_HOST) and any DNS records you've set up every single time.
+#
+#   An Elastic IP is a STATIC public IP that you own — it never changes
+#   even if you stop/start the instance. Once allocated and associated,
+#   your EC2_HOST secret stays valid forever.
+#
+#   Cost: Free as long as the Elastic IP is attached to a RUNNING instance.
+#   You are charged only when the IP is allocated but NOT associated.
+# =============================================================================
+
+name: Deploy PredictIQ to AWS EC2
+
+# ── Trigger ────────────────────────────────────────────────────────────────────
+# This pipeline runs automatically on every push to the "main" branch.
+# Feature branches (dev, staging, etc.) are NOT deployed automatically —
+# only code that has been merged/pushed to main triggers a production deploy.
+on:
+  push:
+    branches: [main]
+
+jobs:
+  deploy:
+    # GitHub spins up a fresh Ubuntu VM for each run.
+    # "ubuntu-latest" currently maps to Ubuntu 22.04.
+    runs-on: ubuntu-latest
+
+    steps:
+      # ── Step 1: Checkout ──────────────────────────────────────────────────
+      # Downloads your repository code into the GitHub Actions runner VM.
+      # Required for any workflow — without it the workspace is empty.
+      - name: Checkout code
+        uses: actions/checkout@v3
+
+      # ── Step 2: Deploy to EC2 ─────────────────────────────────────────────
+      # Uses appleboy/ssh-action to SSH into your EC2 server and run commands.
+      #
+      # What the script does, line by line:
+      #   cd /home/ubuntu/predictiq   — Navigate to the cloned repo directory
+      #   git pull origin main        — Pull the latest code from GitHub
+      #                                 (the same commit that triggered this run)
+      #   docker-compose down         — Gracefully stop and remove running containers
+      #                                 (frees ports, prevents "port already in use" errors)
+      #   docker-compose up -d --build— Rebuild all Docker images from scratch using
+      #                                 the updated code, then start containers in
+      #                                 detached mode (-d = background, terminal stays free)
+      #   echo "Deployment complete!" — Print confirmation to the Actions log
+      - name: Deploy to EC2
+        uses: appleboy/ssh-action@master
+        with:
+          host: ${{ secrets.EC2_HOST }}       # EC2 public IP or Elastic IP
+          username: ${{ secrets.EC2_USER }}   # "ubuntu" for Ubuntu AMIs
+          key: ${{ secrets.EC2_SSH_KEY }}     # Full content of your .pem private key
+          script: |
+            cd /home/ubuntu/predictiq
+            git pull origin main
+            docker-compose down
+            docker-compose up -d --build
+            echo "Deployment complete!"
+
+      # ── Step 3: Verify Deployment ─────────────────────────────────────────
+      # After containers start, we immediately hit the health check endpoint
+      # to confirm the API is actually responding — not just "started".
+      #
+      # What the health check verifies:
+      #   - The FastAPI backend container started successfully
+      #   - Nginx reverse-proxied the request correctly to port 8000
+      #   - The app is serving HTTP 200 responses (not stuck in startup or crashed)
+      #   - The /api/health route is reachable from localhost on the EC2 instance
+      #
+      # curl flags explained:
+      #   -f  : "fail silently" — exits with a non-zero code on HTTP errors (4xx/5xx)
+      #          Without -f, curl would return exit code 0 even on a 404 or 500,
+      #          making the step appear successful when the app is actually broken.
+      #
+      # || exit 1:
+      #   If curl returns a non-zero exit code (health check failed), this forces
+      #   the entire workflow step to fail. GitHub Actions marks the deployment
+      #   as FAILED and sends you a notification email. You will NOT be left with
+      #   a broken deploy that looks successful.
+      - name: Verify deployment
+        uses: appleboy/ssh-action@master
+        with:
+          host: ${{ secrets.EC2_HOST }}
+          username: ${{ secrets.EC2_USER }}
+          key: ${{ secrets.EC2_SSH_KEY }}
+          script: |
+            curl -f http://localhost/api/health || exit 1
+            echo "Health check passed!"

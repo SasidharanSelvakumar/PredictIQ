@@ -1,0 +1,236 @@
+# =============================================================================
+# docker-compose.yml — Multi-Container Application Orchestration
+# =============================================================================
+#
+# WHAT IS DOCKER COMPOSE?
+#   Docker Compose lets you define and run multi-container applications
+#   with a single YAML file and a single command: docker-compose up
+#
+#   Instead of manually running 4 separate `docker run` commands with
+#   all their flags and network configurations, Compose handles everything:
+#     - Building images from Dockerfiles
+#     - Creating a shared network so containers can reach each other by name
+#     - Starting containers in dependency order (depends_on)
+#     - Mounting volumes for persistent data
+#     - Loading environment variables from .env
+#
+# WHAT DOES -d FLAG DO IN docker-compose up -d?
+#   -d stands for "detached mode".
+#   Without -d: containers run in the foreground, logs stream to your terminal,
+#               pressing Ctrl+C stops all containers.
+#   With -d:    containers run as background processes. Your terminal is free.
+#               Use `docker-compose logs -f` to stream logs when needed.
+#               Use `docker-compose down` to stop everything.
+#   In production (EC2), always use -d — you don't want containers to stop
+#   when you close your SSH session.
+#
+# FOUR SERVICES:
+#   db      → PostgreSQL database (stores predictions)
+#   mlflow  → MLflow experiment tracking server (stores ML run history)
+#   backend → FastAPI + ML model (fraud detection API)
+#   nginx   → Reverse proxy + React frontend (public entry point)
+#
+# HOW CONTAINERS COMMUNICATE:
+#   Docker Compose creates a default bridge network named "predictiq_default".
+#   All services on this network can reach each other using the service NAME
+#   as the hostname. So the backend can connect to the database using:
+#     postgresql://predictiq:password@db:5432/predictiq
+#   "db" resolves to the PostgreSQL container's IP automatically.
+# =============================================================================
+
+version: "3.8"
+
+services:
+
+  # ============================================================================
+  # SERVICE 1: db — PostgreSQL Database
+  # ============================================================================
+  #
+  # WHAT THIS SERVICE DOES:
+  #   Runs a PostgreSQL 15 database server that stores all fraud predictions.
+  #   Every POST /predict call saves a row here via SQLAlchemy.
+  #
+  # WHY POSTGRESQL INSTEAD OF SQLITE IN PRODUCTION?
+  #   SQLite is a file-based database — only ONE process can write at a time.
+  #   If two API requests arrive simultaneously, one waits for the other.
+  #   PostgreSQL handles thousands of concurrent connections and is ACID-compliant,
+  #   making it production-grade for financial transaction data.
+  #
+  # WHAT DO VOLUMES DO? (Data Persistence)
+  #   Containers are ephemeral — when a container is removed, ALL its data
+  #   inside the container filesystem is DELETED. The database would be wiped
+  #   every time you restart!
+  #
+  #   volumes: postgres_data:/var/lib/postgresql/data
+  #   This maps a named volume "postgres_data" to the directory where
+  #   PostgreSQL stores its data files. The volume lives OUTSIDE the container
+  #   on Docker's managed storage. When the container is removed and recreated,
+  #   the volume is re-attached and all data is preserved.
+  #
+  #   Think of volumes like USB drives — the container is the computer,
+  #   the volume is a portable drive. Destroy the computer, the drive survives.
+  db:
+    image: postgres:15
+    environment:
+      POSTGRES_DB:       predictiq   # Database name to create on startup
+      POSTGRES_USER:     predictiq   # Database username
+      POSTGRES_PASSWORD: password    # Database password
+      # In production, move password to .env:
+      # POSTGRES_PASSWORD: ${DB_PASSWORD}
+    volumes:
+      # Named volume → mounts to where PostgreSQL stores its data files
+      - postgres_data:/var/lib/postgresql/data
+    ports:
+      # Map container port 5432 → host port 5432
+      # Allows connecting with a local DB client (pgAdmin, DBeaver) for debugging
+      # In production, remove this to prevent direct database access from internet
+      - "5432:5432"
+    # Optional health check — other services wait until postgres is ready
+    healthcheck:
+      test:     ["CMD-SHELL", "pg_isready -U predictiq"]
+      interval: 10s
+      timeout:  5s
+      retries:  5
+
+  # ============================================================================
+  # SERVICE 2: mlflow — ML Experiment Tracking Server
+  # ============================================================================
+  #
+  # WHAT THIS SERVICE DOES:
+  #   Runs the MLflow tracking server that stores all ML experiment data:
+  #   training runs, hyperparameters, metrics, model artifacts.
+  #   The dashboard is accessible at http://localhost:5000 (or /mlflow/ via nginx).
+  #
+  # WHY A VOLUME FOR /mlruns?
+  #   MLflow writes experiment data to /mlruns inside the container.
+  #   Without a volume, all experiment history is lost when the container restarts.
+  #   - ./mlruns:/mlruns maps the local mlruns/ directory to /mlruns in the container
+  #   - When train.py runs (inside or outside Docker), it writes to ./mlruns
+  #   - MLflow server reads from the same ./mlruns directory
+  #   - Data persists across container restarts
+  mlflow:
+    image: python:3.11-slim
+    command: >
+      bash -c "pip install mlflow &&
+               mlflow server
+               --host 0.0.0.0
+               --port 5000
+               --backend-store-uri sqlite:///mlruns/mlflow.db
+               --default-artifact-root /mlruns"
+    volumes:
+      # Bind mount: maps the local ./mlruns folder to /mlruns inside the container
+      # Same data is visible in both places simultaneously
+      - ./mlruns:/mlruns
+    ports:
+      - "5000:5000"
+
+  # ============================================================================
+  # SERVICE 3: backend — FastAPI Fraud Detection API
+  # ============================================================================
+  #
+  # WHAT THIS SERVICE DOES:
+  #   Runs the FastAPI application that:
+  #     - Loads the trained ML model (model.pkl) on startup
+  #     - Exposes /predict, /batch-predict, /model-info, /predictions endpoints
+  #     - Writes prediction results to PostgreSQL
+  #
+  # build: context + dockerfile:
+  #   Tells Docker Compose to BUILD an image from a Dockerfile, not pull from Hub.
+  #   context: .  → build context is the predictiq/ directory (all files available)
+  #   dockerfile: backend/Dockerfile → which Dockerfile to use
+  #   The build context must be predictiq/ (not backend/) because the Dockerfile
+  #   COPYs from both ml/ and backend/ directories.
+  #
+  # env_file: .env:
+  #   Loads all KEY=VALUE pairs from .env as environment variables in the container.
+  #   The DB_URL in .env uses "db" as the hostname — which resolves correctly
+  #   inside Docker's network (the "db" service above).
+  #
+  # WHAT IS depends_on?
+  #   depends_on controls SERVICE START ORDER.
+  #   backend: depends_on: [db, mlflow] means:
+  #     Docker Compose starts db and mlflow BEFORE starting backend.
+  #   WHY? The FastAPI app tries to connect to PostgreSQL on startup (init_db).
+  #   If the database hasn't started yet, the connection fails and the app crashes.
+  #
+  #   IMPORTANT CAVEAT: depends_on only waits for the container to START,
+  #   not for the service INSIDE it to be READY. PostgreSQL might be starting
+  #   up when the backend tries to connect. That's why the healthcheck on db
+  #   helps — depends_on condition: service_healthy waits for readiness.
+  #
+  # volumes - ./ml/models:/app/ml/models:
+  #   Mounts the local ml/models/ directory (where model.pkl lives) into
+  #   the container. This means:
+  #     - You can retrain the model locally and the container picks it up
+  #       without rebuilding the Docker image (just restart the container)
+  #     - The model artifacts are not baked into the image (smaller image)
+  backend:
+    build:
+      context:    .
+      dockerfile: backend/Dockerfile
+    env_file: .env
+    depends_on:
+      db:
+        condition: service_healthy   # Wait until PostgreSQL passes health check
+      mlflow:
+        condition: service_started   # Just wait for MLflow container to start
+    volumes:
+      # Mount local ml/models/ so the container uses the latest trained model
+      - ./ml/models:/app/ml/models
+    ports:
+      # Expose FastAPI directly for development/debugging
+      # nginx routes /api/* → port 8000 in production
+      - "8000:8000"
+    restart: unless-stopped   # Auto-restart on crashes
+
+  # ============================================================================
+  # SERVICE 4: nginx — Reverse Proxy + Frontend
+  # ============================================================================
+  #
+  # WHAT THIS SERVICE DOES:
+  #   nginx is the public-facing entry point for the entire application.
+  #   It runs on port 80 (standard HTTP) and:
+  #     1. Serves the React SPA (static HTML/JS/CSS files)
+  #     2. Proxies /api/* requests to the FastAPI backend
+  #     3. Proxies /mlflow/* requests to the MLflow UI
+  #
+  # WHY NGINX IN FRONT OF FASTAPI?
+  #   In production, you'd also add:
+  #     - SSL/TLS termination (HTTPS) — nginx handles certificates
+  #     - Gzip compression — nginx compresses responses automatically
+  #     - Rate limiting — protect the API from abuse
+  #     - Caching — cache static assets aggressively
+  #     - Load balancing — distribute requests across multiple backend replicas
+  #
+  # depends_on: backend:
+  #   nginx must start AFTER the backend so it has something to proxy to.
+  #   Otherwise nginx starts, someone hits /api/, nginx tries to forward to
+  #   backend:8000 but nothing is listening yet → 502 Bad Gateway.
+  nginx:
+    build:
+      context:    .
+      dockerfile: frontend/Dockerfile
+    depends_on:
+      - backend
+    ports:
+      # Port 80 is the standard HTTP port
+      # Users visit http://your-server-ip (no port number needed)
+      - "80:80"
+    restart: unless-stopped
+
+# ==============================================================================
+# VOLUMES — Named Volume Declarations
+# ==============================================================================
+#
+# Named volumes declared here are managed by Docker (stored in Docker's
+# storage area, usually /var/lib/docker/volumes/ on Linux).
+# Unlike bind mounts (./local:./container), named volumes:
+#   - Are managed by Docker (not exposed as plain folders on the host)
+#   - Survive docker-compose down (data preserved)
+#   - Are deleted only with docker-compose down -v (explicit volume deletion)
+#   - Work consistently across operating systems (Windows/Mac/Linux)
+#
+# postgres_data stores the entire PostgreSQL database — all prediction history.
+# NEVER run docker-compose down -v in production without a backup.
+volumes:
+  postgres_data:
